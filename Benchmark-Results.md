@@ -1,22 +1,20 @@
-# net-sim benchmark: fuse vs QUIC/HTTP3
+# Benchmark results: fuse vs QUIC/HTTP3
 
-Harness: `scripts/net-sim/`. Two podman pods (separate network namespaces)
-joined by a real bridge network (`fusenet`) - a real veth/IP kernel path and
-1500 MTU, not loopback. Full design notes: `scripts/net-sim/README.md`.
+See [Architecture](Architecture) for how the harness is built and
+[Design Decisions](Design-Decisions) for why it's built that way. This page
+is just the numbers.
 
 ## Setup
 
 - **fuse**: `fuse_quickstart_send`/`recv` (this repo's own protocol), raw
   UDP, 6 lanes (6 concurrent `std::thread`s, one per lane), custom
-  congestion control, **AES-256-GCM encrypted** - PSK-derived session key via
-  TLS 1.3 HKDF (wolfSSL), independently verified end to end (see "Encryption"
-  below), not just a config flag.
+  congestion control, **AES-256-GCM encrypted** - see "Encryption" below.
 - **QUIC**: `curl --http3-only` against a `caddy` HTTP/3 file server (`tls
-  internal`, self-signed, TLS 1.3 mandatory per the QUIC spec). Stock Fedora
-  packages, no custom tuning.
+  internal`, self-signed, TLS 1.3 mandatory per the QUIC spec). Stock
+  Fedora packages, no custom tuning.
 - Payload: `SIZE_MB=2048` (2 GiB) each run.
 - Same host, same `fusenet` bridge, one pod-create/destroy cycle per run,
-  100 independent runs per protocol (`scripts/net-sim/benchmark.sh 100`).
+  **100 independent runs per protocol** (`scripts/net-sim/benchmark.sh 100`).
 
 This is **not a fair fight by design**, and that's the point of running it
 this way: fuse is a protocol built and tuned for exactly this transport;
