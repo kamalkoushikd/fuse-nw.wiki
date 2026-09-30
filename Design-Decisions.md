@@ -1,220 +1,278 @@
-# Design decisions
+# Fuse protocol: design decisions and iterations
 
-Every non-obvious choice in `scripts/net-sim/`, in the order they came up
-building it: the problem, what it looks like when it breaks, what was tried
-or considered, and why the final choice won. Written from what actually
-happened, not reconstructed after the fact.
+See [Architecture](Architecture) for what the protocol looks like now.
+This page is how it got there: the staged build plan's rationale, the wire
+format's version-by-version history, the performance iterations the
+benchmark suite drove, and the open tradeoffs still awaiting a decision.
+Primary sources: `BUILD.md`, `docs/ROADMAP.md`, `include/fuse/proto/wire.hpp`,
+`bench/RESULTS.md`, `Fuse Open Design Decisions.pdf`, `bugs_to_be_fixed.md`,
+and `git log`.
 
-## 1. Containers instead of VMs
+## Why staged, and why this order
 
-**Problem**: the original harness (now `legacy/`) booted a full Fedora VM
-per side under QEMU/KVM - `dnf --installroot` rootfs, a generic dracut
-initramfs, a custom `guest-init.sh` as PID 1 - just to get a real kernel
-network path instead of loopback (loopback lets fuse adapt into a 16 KiB
-block a real link never would).
+`BUILD.md` is written as a staged spec "for an agent to implement against -
+each stage has a fixed scope, explicit acceptance criteria, and depends
+only on prior stages. Do not skip ahead." The ordering itself is a design
+decision: get a correct, lock-free, zero-allocation datagram layer working
+first (Stage 1) with nothing above it, *then* add the handshake that
+negotiates it (Stage 2), *then* parallelize (Stage 3), *then* let
+per-stream policy vary (Stage 4), *then* add congestion control on top of
+that per-stream model (Stage 5) - each stage's acceptance criteria assume
+the previous ones already hold and are already tested.
 
-**Why containers work just as well**: two containers on a bridge network
-*already are* two separate network namespaces joined by a veth/bridge pair
-- a real kernel IP path, real 1500 MTU, no physical NIC in the loop. That's
-exactly what the VMs were emulating with tap devices, minus the kernel
-boot, minus the rootfs build, minus the initramfs.
+## Why UDP + custom framing, not TCP or QUIC
 
-**Tradeoff accepted**: containers share the host kernel - less isolation
-than a VM. Irrelevant here; this is a throughput/correctness benchmark
-harness, not a security boundary.
+Stated directly in `docs/ROADMAP.md`: Fuse targets workloads that mix
+loss-tolerant and loss-intolerant streams *in the same session*, each
+picking its own tradeoff. TCP gives one reliability/ordering policy for an
+entire connection; QUIC improved on that with per-stream *flow* control but
+kept congestion control *connection-wide*. Fuse's core architectural bet is
+that congestion control itself should be per-stream - see below.
 
-## 2. Podman, not Docker
+## Why per-stream (not per-session) congestion control
 
-Already installed on this Fedora host. Native `podman kube play` support
-for Kubernetes-style Pod YAML, which maps directly onto "config lives in
-YAML, not script flags." Rootless-capable in principle (see #3 for why that
-didn't hold here). No daemon to run.
+The single most-repeated design claim across every doc: "a deliberate
+divergence from QUIC, where congestion control is connection-wide even
+though flow control is per-stream" (`BUILD.md` Stage 5). The claim this
+enables: sustained loss on one `LOSSLESS=1` bulk stream doesn't throttle an
+unrelated `LOSSLESS=0` telemetry stream sharing the session. This is also
+the specific claim [Benchmarks](Benchmarks) §3 tests directly - a
+saturating bulk transfer produces no measurable latency inflation on a
+concurrent probe stream, where multiplexing the same two workloads onto one
+QUIC connection inflates p99 latency 82x. The honest qualification
+(ROADMAP.md, RESULTS.md both state it): QUIC recovers most of that with a
+*second* connection - so the accurate claim is "isolation within one
+session," not "QUIC is broken."
 
-## 3. Rootful podman (via `pkexec`), not rootless
+## Why loss detection is a single bitwise op
 
-**Problem hit**: rootless podman's default networking (`pasta`) fails
-outright in this environment, for *any* bridge network:
+`missing = expected_mask & ~received_bitmask`, enumerated via
+`__builtin_ctzll`. `BUILD.md` §1.4 explicitly rules out alternatives
+considered: no hashing, no Hamming codes, no range-checksums - "they can't
+detect data that never arrived, only corruption in data already present."
+This is a detection mechanism, not an integrity mechanism; integrity is a
+separate concern (digest verification on resume, AEAD tags under
+encryption).
 
-```
-Error: setting up Pasta: pasta failed with exit code 1:
-Failed to remount /: Permission denied
-```
+## Why zero heap allocation on the data path
 
-Confirmed this wasn't specific to the harness by reproducing it with a bare
-`podman run --network <bridge-net> ...` - same error, nothing to do with
-fuse or QUIC.
+Enforced, not just aspired to: a test replaces global `operator new` and
+asserts zero allocations across a sustained send/receive/ack loop
+(`docs/ROADMAP.md`). The registry is a fixed-size circular array
+(`std::array<RegistrySlot, window_size>`), indexed by `seq_no % window_size`
+- no hash map, no dynamic growth after startup, `memcpy` in and out only.
 
-**Fix**: root podman doesn't go through pasta at all (real netavark bridge
-plumbing, real `CAP_NET_ADMIN`). Batched the whole network/pod lifecycle
-into one `pkexec` call per script invocation - same reason the old
-`setup-net.sh` needed root for host bridge/tap devices, one graphical
-password prompt instead of several.
+## Why no locks in the worker hot path
 
-**If this doesn't hold on your machine** (rootless bridging works fine, or
-`pasta` isn't broken there): nothing here requires root in principle - the
-`pkexec` wrapper exists purely to route around this one environment's
-breakage.
+Each `SenderRegistry` has exactly one writer - its owning worker thread.
+The aux thread (handling Heartbeat/ACK/NACK for *all* streams) only pushes
+onto lock-free SPSC queues feeding the right worker; it never touches a
+registry directly. `BUILD.md` §3.2 is explicit that NACK routing to the
+correct worker is asserted in tests by thread ID, not just assumed from
+architecture.
 
-## 4. Two separate pods, not one shared-netns pod
+## Why SETUP uses a hash reply, not a boolean ack
 
-The *old* VM-in-pod design (`legacy/podman/pod.yaml`) put both VMs in **one**
-pod's shared network namespace, with manually created tap devices inside
-it - because rootless bridging was broken (see #3) and, at the time,
-routing around it meant giving the pod raw `CAP_NET_ADMIN` and building the
-bridge by hand *inside* that one shared netns. Two VMs each got their own
-tap/virtio-net interface plugged into that internal bridge, so they were
-still "two hosts" despite sharing a pod.
+`BUILD.md` §2.2, explaining the DATA → HASH-REPLY → FINACK handshake: "a
+corrupted boolean reply has no way to be caught; a corrupted hash simply
+fails to match anything." A flipped bit in "yes I got it" is indistinguishable
+from a correct "yes"; a flipped bit in a hash is very unlikely to
+coincidentally re-validate.
 
-That's not what a container-bridge test should look like. The actual ask
-was two *containers* with a real bridge *across* them - genuinely separate
-network namespaces, not one namespace with manually multiplexed interfaces.
-Once rootful podman was already the plan (root sidesteps the pasta problem
-directly), there was no more reason to keep the shared-netns workaround:
-`rx-pod.yaml` and `tx-pod.yaml` are separate Pod resources, each played
-onto the same `fusenet` bridge network, each in its own netns.
+## Why encryption is off by default, and fails closed when required
 
-## 5. SELinux: `container_file_t` relabel, not `spc_t`
+Both `docs/ROADMAP.md` and `BUILD.md` state this as a deliberate departure
+from QUIC (which mandates encryption): "Encryption is a local configuration
+decision, not something negotiated over the wire after the fact... This
+avoids a downgrade-attack shape where one side could be tricked into
+skipping encryption via a manipulated in-band negotiation message." A peer
+that requires encryption on a build without the crypto backend fails
+closed (`TransferStatus::Unsupported` / `FUSE_ERR_UNSUPPORTED`) rather than
+silently sending plaintext - verified in `session_crypto.cpp`'s two build
+variants (see the [net-sim benchmark's encryption verification](Net-Sim-Benchmark-Results#encryption)
+for an independent confirmation of this fail-closed behavior from outside
+the protocol's own test suite).
 
-**Problem hit**: executing the bind-mounted fuse binaries failed even after
-`podman kube play`'s automatic hostPath relabel:
+## Why PSK, not certificates
 
-```
-stdbuf: failed to run command 'fuse_quickstart_recv': Permission denied
-```
+`BUILD.md` §7.2: "Given the trust model elsewhere in this plan (known
+daemon, known peer, not an anonymous internet client), wolfSSL's PSK
+cipher suites are the right fit - avoids the complexity and overhead of a
+certificate/PKI setup for a link where both ends are already known to each
+other." Certificate-based auth is named as a valid *future* option, not
+in scope now. The real cost of this choice: **no forward secrecy** -
+stated as a load-bearing caveat in every benchmark doc, not buried.
 
-`podman-kube-play(1)` documents that hostPath volumes get an automatic
-SELinux shared label (`z`) - but that only covers read/write, not execute.
-Fedora's enforcing SELinux blocks `container_t` from *executing* content off
-a host bind-mount regardless.
+## Why DTLS wraps the whole link, not each stream
 
-**First instinct, rejected**: the old VM harness solved a similar-looking
-problem - SELinux blocking `/dev/kvm`/`/dev/net/tun` passthrough - with
-`securityContext.seLinuxOptions: {type: spc_t}` (a "super privileged
-container" type, effectively unconfined). Tried the same fix here. Claude
-Code's own auto-mode safety classifier flagged the edit as a security-weaken
-action and blocked it, which was the right prompt to reconsider: `spc_t`
-disables SELinux confinement for the *entire* container. That's proportionate
-for genuine raw-device passthrough; it's overkill for "let it exec one
-bind-mounted file."
+`BUILD.md` §7.1: "TLS assumes a reliable, ordered byte stream underneath
+it, which Fuse's block layer does not provide" - hence DTLS, not TLS, and
+one DTLS session secures the whole daemon-to-peer link (all streams and the
+aux channel ride inside it), not one session per stream. Consequence: when
+encryption is forced, SETUP must happen *after* the DTLS handshake
+completes, or stream topology would be negotiated in the clear.
 
-**Actual fix**: `chcon -t container_file_t -R` the host directory once, in
-`stage-bin.sh`. `container_file_t` is podman's own documented label for
-exactly this case. No root needed to label files you own. No pod security
-context changes at all - the pods stay fully confined.
+## Why the fast (non-DTLS) crypto path exists at all, given DTLS already covers encryption
 
-## 6. Literal IP, not DNS, for the sender's peer address
+[Benchmarks](Benchmarks) answers this with a number: DTLS costs 44-56%
+throughput because a per-lane DTLS session serializes on its record layer
+and gives up GSO batching entirely. The session-key-once, AEAD-per-lane
+path (`session_crypto.cpp`) costs only ~18%, because deriving one key per
+session and sealing each lane independently keeps crypto parallel *and*
+keeps batching intact. Both paths coexist because they trade differently:
+DTLS buys forward secrecy at a much higher throughput cost; the fast path
+buys throughput and gives up forward secrecy. Neither is strictly better -
+see `docs/USAGE.md` §5 for the explicit guidance on which to pick.
 
-**Problem hit**: with `PEER=rx` (a hostname) and QUIC-style DNS resolution
-assumed, `fuse_quickstart_send` failed immediately:
+## The wire format's actual version history
 
-```
-send failed: configuration error
-```
+`include/fuse/proto/wire.hpp` documents every bump and exactly what forced
+it - the most literal "iterations" artifact in the repo:
 
-Traced to `src/proto/transfer.cpp` / `src/proto/udp_common.cpp`:
-`UdpSocket::resolve()` calls `inet_pton()` only - no `getaddrinfo()`, no DNS,
-anywhere in the path. Confirmed in `examples/quickstart_send.cpp`:
-`cfg.host = argv[1]` goes straight through, unresolved. A hostname like
-`rx` never works here, even though `aardvark-dns` (podman's embedded
-resolver) would happily resolve it for anything else on the network.
+| version | what changed | why |
+|---|---|---|
+| v2 | explicit byte offset added to the DATA block header | without it, a receiver must infer position as `seq_no * block_size` - "silently breaks the moment block size varies within a stream," which adaptive block sizing does by design |
+| v3 | receive window widened from one `uint64` bitmask (64 blocks) to a multi-word bitmask; handshake nonce added to StreamStart/Ack | a stale ACK from a prior session could otherwise be mistaken for confirmation of a new one |
+| v4 | server-chosen salt added to HelloAck | the session key used to be derived from the client's salt alone - replaying/retrying a HELLO before its first reply arrived could make two live connections derive the *same* key while both restart their AEAD sequence numbers at 0: an AES-GCM (key, nonce) collision. Mixing in a server-fresh salt per HELLO makes that structurally impossible regardless of client behavior |
+| v5 | `window_size` widened from one wire byte to two, raising `kMaxWindow` from 255 to 1024 | the old ceiling was *the* throughput limit on any link with real bandwidth-delay product - the wire field itself couldn't express a larger window |
+| v6 | `stream_base_offset` + `file_total_bytes` added to StreamStart | lets a receiver write each block straight to its final file position as it arrives, instead of buffering a whole stream in memory first |
+| v7 (current) | resume support: StreamStart carries a `file_id`, receiver answers with `ResumeRanges`, a resumed transfer ends with a whole-file `FileDigest` | enables the interrupted-transfer-resume feature documented in `docs/USAGE.md` |
 
-**Fix**: `tx-pod.yaml`'s `PEER` is a literal `@RX_IP@` placeholder.
-`run.sh` plays `rx` first, reads its real assigned address via
-`podman inspect rx-app --format '{{.NetworkSettings.Networks.fusenet.IPAddress}}'`,
-and `sed`s that into a rendered copy of `tx-pod.yaml` before playing it.
+Note v5 and v4 in particular: v4 was a **security fix** (closing a real
+key-reuse hazard), and the PDF's open-decisions item #5 notes the team
+deliberately held off bundling unrelated wire changes (a wider in-flight
+window, a per-message connection ID) into the same bump right after a
+security-motivated format change, specifically to keep that change
+reviewable on its own.
 
-## 7. Caddy + curl for the QUIC comparison, not a QUIC stack built from source
+## Performance iterations: how the throughput number actually moved
 
-Fedora's packaged `curl` already links `ngtcp2`/`nghttp3` (`curl -V` shows
-`HTTP3` in its feature list) - HTTP/3 client support with nothing extra
-installed. `caddy` is a packaged Fedora binary with automatic HTTP/3 and
-zero-config TLS (`tls internal`, self-signed). Both stock `dnf`/`microdnf`
-packages. Reaching for either over compiling `ngtcp2`/`quiche`/`lsquic`
-by hand was the "already-installed dependency solves it" call - a from-source
-QUIC stack would have added real build complexity for no benefit over what
-Fedora already ships.
+`bench/RESULTS.md` §9 documents this as a literal table, single-lane file
+transfer:
 
-## 8. `curl --resolve` + a named Caddyfile site, not a bare `:443` block
+| stage | throughput | change |
+|---|---:|---|
+| original: 1 syscall/datagram, no sharding | 237 MB/s | baseline - **lost to QUIC by 2.5-2.9x** |
+| + `MSG_WAITFORONE`, non-blocking drain | 448 MB/s | 1.9x - fixed a batch-fill deadlock |
+| + adaptive block size to 16 KiB | 995 MB/s | 2.2x |
+| + 1 GiB working set | 1327 MB/s | — |
+| + 4 lanes (sharding) | 3981 MB/s | parallelism |
 
-**Problem hit**: the very first end-to-end test failed the TLS handshake
-outright:
+The root cause behind the first jump (§5, "packet-rate ceiling"): at any
+block size, throughput was linear in block size but packet rate flatlined
+at ~213k/s - the bottleneck was **one `sendto()` syscall per datagram**, not
+bandwidth. Switching to UDP GSO on send and `recvmmsg` on receive is,
+per the README, specifically "what closed the gap" against QUIC - going
+from losing by 2.5-2.9x to winning.
 
-```
-* TLS connect error: error:0A000438:SSL routines::tlsv1 alert internal error
-```
+## Two bugs the benchmark/testing process itself found and fixed
 
-...with **zero** corresponding log output from caddy - the request never
-reached its HTTP layer. Root cause: a bare `:443` site block gives caddy's
-automatic HTTPS no hostname to select a certificate for, and a client
-connecting straight to an IP literal sends no SNI to match against. The
-handshake fails before caddy's logging even engages.
+These are worth documenting as *how the testing found real bugs*, not just
+what the fixes were:
 
-**Fix**: named the site `quic-rx.local:443` in the Caddyfile, then had curl
-send that name as both SNI and Host via `--resolve quic-rx.local:443:<real-ip>`
-- the standard trick for testing an HTTPS server that has no real DNS entry.
-`-k` (skip cert verification) alone doesn't fix this: it only disables the
-*client's* validation of the cert it receives, it doesn't make the *server*
-pick one to send in the first place.
+- **Fixed retransmission timeout (5 ms) collapsed throughput on any
+  real-RTT path.** Loopback's microsecond RTT never exposed this. The very
+  first high-RTT emulated-network run did: `16 MiB @ 50 ms RTT` went from
+  **4.8 MB/s (1877 retransmits)** to **39.6 MB/s (0 retransmits)** once the
+  RTO became ~2×RTT (the congestion controller's own RTT estimate) instead
+  of a fixed constant. An 8x throughput gain from one bug fix, found only
+  because the network-emulation testing in [Benchmarks](Benchmarks) §4a
+  existed at all. Shipped in `src/proto/transfer.cpp`.
+- **wolfSSL's default CMake build silently used software AES.** wolfSSL's
+  CMake build has no AES-NI option (autotools-only); the default build
+  measured **151 MB/s** for AES-256-GCM. Wiring in `aes_asm.S` +
+  `aes_gcm_asm.S` (`-DWOLFSSL_AESNI`) took it to **4852 MB/s** - a **32x**
+  swing from a build-configuration fix alone. With software AES, encrypted
+  Fuse *lost* to QUIC by 8x; with AES-NI wired in, it wins. This is now
+  automated in `FuseWolfSSL.cmake`, which logs which path it selected.
 
-## 9. Host-mounted, line-buffered, `tee`'d logs, not `podman logs`
+## Twelve open tradeoffs (not yet decided)
 
-**Goal**: watch a transfer live (`tail -f`) without needing root, even
-though the pods themselves run rootful.
+`Fuse Open Design Decisions.pdf` (Sep 25, 2026) lists items found "while
+fixing bugs in Fuse" that "aren't simple fixes - each one involves a
+trade-off, and needs a decision" before code changes. Condensed (see the
+PDF for full wording):
 
-**Problem hit along the way**: piping the binary's output straight to `tee`
-made it appear only at process exit, not live - because a program's stdout
-switches from line-buffered to fully-buffered as soon as it's not a tty
-(which a pipe isn't). Fixed with `stdbuf -oL -eL` wrapped around the actual
-binary invocation, forcing line buffering regardless of what's downstream.
+| # | Topic | The tradeoff |
+|---|---|---|
+| 1 | Autoscaling worker pool exists but isn't wired into the real send/receive path | turn it on for real (bigger change, real upside) vs. leave static |
+| 2 | IPv4-only | add IPv6 now vs. defer until needed |
+| 3 | Sender keeps a full copy of every unsent chunk in its retransmit registry (~4 MB/connection) | point at the caller's original buffer instead (saves memory, but requires the app to keep that buffer alive - safe in one code path, risky in another) |
+| 4 | `send_file`/`receive_file` load the whole file into memory | stream in chunks now vs. keep documenting the memory requirement |
+| 5 | In-flight window capped low; no per-message connection ID | bundle both into the next wire-format bump vs. wait for one that's needed anyway - held off bundling *right after* the v4 security fix specifically to keep that change independently reviewable |
+| 6 | Control messages (ACK/NACK/close) aren't encrypted even when data is | the most dangerous version of this (connection-freezing) is already fixed; closing the rest means encrypting control traffic too, at a cost |
+| 7 | A retried connection attempt can create a duplicate half-finished connection (resource leak, not a security issue - that part's fixed) | proper retry dedup (fiddly) vs. a cleanup sweep vs. leave it (bounded by realistic retry counts) |
+| 8 | Unencrypted mode has no peer identity verification | this is how unencrypted mode is *supposed* to work, not a bug - needs clearer documentation either way |
+| 9 | CPU pinning is measured to hurt (~6%) but nothing warns when it's enabled, because the library has no logging at all | build a small logging system vs. hand back a value the caller can print itself |
+| 10 | NUMA-aware placement compiles and no-ops safely where unsupported, but was never measured on real NUMA hardware | run it for real and document, vs. mark "built but unverified" |
+| 11 | `send_lane()` is ~280 lines doing handshake + batching + retransmit-on-NACK + retransmit-on-RTO + block-size adaptation in one function | split it up now vs. wait - a lot of tested changes just landed in that exact function |
+| 12 | An automated code-graph tool flagged 195 possibly-disconnected pieces of code | needs human review to tell genuinely dead code from tool noise |
 
-Logs land in a host-mounted `.cache/logs/` directory (world-readable, 644),
-so `tail -f .cache/logs/rx.log` works as your own user with no `pkexec`
-needed to watch a run in progress - only the pod lifecycle itself needs
-root, not observing it.
+## Known bugs and gaps (as of the last audit pass)
 
-## 10. `chown` on an `EXIT` trap, not as the last line
+`bugs_to_be_fixed.md` is a 30-item pre-publication checklist, severity-
+ranked. The seven marked critical, condensed (see the file for exact
+file/line references and full reasoning):
 
-**Problem hit, for real, after a full 100-run benchmark completed
-successfully**: `.cache/logs/` came back entirely `root:root`-owned,
-blocking even reading the CSV output for plotting. The `chown` that was
-supposed to hand it back to the invoking user was the literal last line of
-the privileged block, *after* `podman kube down`/`podman network rm`. Under
-`set -e`, if either of those teardown steps fails for any reason, the whole
-block exits right there - `chown` never runs.
+1. **Out-of-order blocks double-copied** instead of written direct to their
+   final sink position, even though the position is already known on
+   arrival (`reassembly.hpp`/`.cpp`).
+2. **The 64-block window cap is a hard throughput ceiling on any real-RTT
+   path** - at 50 ms RTT, `window_bytes / RTT ≈ 40 MB/s`, about 3% of
+   loopback peak. Fixing it needs a wire-format change (a wider or
+   run-length-encoded ACK range) - called out in both this doc and
+   `docs/ROADMAP.md` as "the single highest-value protocol change left."
+3. A `meta` vector indexed by `seq_no` can, under a specific race, cause the
+   retransmit-lookup guard to silently discard a *valid* retransmit request
+   (`transfer.cpp`).
+4. `StreamStart` has no session ID/nonce, so a stale ACK from an earlier
+   attempt can be mistaken for confirming a new one.
+5. A failed retransmit send on RTO can reset the RTO clock on the *failure*
+   path, risking an unbounded hang under sustained congestion rather than
+   timing out.
+6. No nonce-exhaustion or sequence-reuse guard in `LaneCipher` - the AEAD
+   safety property depends entirely on `seq_no` staying unique per lane per
+   session, with no runtime enforcement.
+7. `auth_failures` is counted but never actually triggers
+   `TransferStatus::AuthFailed` - a receiver under active tampering
+   reports `Incomplete`, not the more actionable auth-failure status.
 
-**Fix**: moved to `trap 'chown -R "$OWNER_UID:$OWNER_GID" ... 2>/dev/null || true' EXIT`
-near the top of each privileged block (`run.sh`, `quic/run.sh`,
-`bench-loop.sh`), so it runs unconditionally on any exit path, success or
-failure.
+The other 23 (architecture gaps like the worker pool not driving the real
+send loop, IPv6, reliability issues like `send_file` reading a whole file
+into RAM, and code-quality items) are in the full document, ranked by
+severity, each with exact file/line references.
 
-## 11. `LANES` is the real "more cores" lever - there's no container CPU cap to raise
+## The build-out, commit by commit
 
-Asked at one point to "increase the core count assigned to the docker
-machines." There wasn't one to raise: podman containers get the full host
-core count by default - unlike the old VM harness, which genuinely capped
-each guest to `-smp 4`, there's no VM to size here at all.
+22 commits total (`git log`), in order:
 
-Traced the actual parallelism knob instead: `src/proto/transfer.cpp` spawns
-exactly one `std::thread` per lane, for both send and receive
-(`send_lane`/`recv_lane`). Lane count *is* core usage for this protocol.
-`rx-pod.yaml` and `tx-pod.yaml` must agree on `LANES` - rx listens on
-`base_port..base_port+LANES-1`, and tx has to send that same count of flows
-or the two sides disagree on the port range entirely.
+1. `2cb0a0e` — initial scaffold: core transport primitives + CMake
+2. `1a0d6ed`, `f1fe9d2` — early sender/receiver test scripts, simplified to a real bind-address option
+3. `b5db24f` — split `UdpSocket` into OS-specific files, added a macOS (Darwin) implementation
+4. `5ee8692`, `c207b7b`, `04d49c5`, `5e2d4b0` — macOS implementation cleanup passes
+5. `fef1fd7` — graceful exit + progress tracking for bulk transfers
+6. `ba57eab` — widened the receive window (the v3 bump above), added IPv6 *scaffolding attempts* (still incomplete per bugs_to_be_fixed.md #12), removed CPU pinning as a default, wired the worker pool into a real transfer path
+7. `20e0caa` — bug-fix pass against the audit doc
+8. `d5f0f46` — receive straight to disk through a lock-free write pipeline (the SPSC ring)
+9. `db951af` — resume support for interrupted file transfers (the v7 wire bump)
+10. `46d7431`, `82a5e01` — PyPI packaging
+11. `60d56e5` — the SDK (`fuse/sdk.h`) built out fully
+12. `63334e3` — benchmarks published (`bench/RESULTS.md`)
+13. `bcf74fc` — new stream orchestrator + throughput-based scaling
+14. Everything from `933642c` onward — the [net-sim](Net-Sim-Architecture) container-bridge harness and this wiki, a separate testing/comparison effort layered on top of the protocol, not a protocol change itself
 
-## 12. One `pkexec` prompt for the whole N-run benchmark sweep
+## Explicit non-goals
 
-Running the harness N times naively - N separate `run.sh` invocations - would
-mean N interactive password prompts, impractical for N=100. Restructured
-into a privileged worker script, `bench-loop.sh`, that loops internally
-(build once, create the network once, then N iterations of
-play/wait/record/teardown for each protocol), invoked by exactly one
-`pkexec bash bench-loop.sh ...` from the unprivileged `benchmark.sh` entry
-point. One password prompt, then fully unattended.
+Repeated verbatim across `BUILD.md` and `docs/ROADMAP.md`, worth stating
+plainly rather than letting an absence look like an oversight:
 
-## 13. Generated outputs stay out of git; only the tooling is committed
-
-`benchmark.csv`, the per-run logs, and the generated figures are all
-reproducible from the committed scripts - so they live under `.cache/`
-(gitignored), same convention the top-level repo already uses. Only
-`*.sh`, `*.py`, `*.yaml`, and the `Containerfile`s are tracked. Rerun
-`stage-bin.sh`/`benchmark.sh`/`plot-benchmark.py` to regenerate any of it.
+- Mid-session worker/stream rebalancing or autoscaling - static at SETUP
+  only, for this version.
+- Mid-session block-size or window-size renegotiation.
+- Mandatory encryption - a deployment where endpoints aren't mutually
+  trusted should set `encryption_required = true`; Fuse doesn't force it
+  the way QUIC does.
+- Certificate/PKI authentication - PSK by design; certs are a possible
+  future option, not in this plan.
+- Any hardcoded workload assumption (GPU telemetry, files, or otherwise)
+  inside Stages 0-5, which must stay workload-agnostic.

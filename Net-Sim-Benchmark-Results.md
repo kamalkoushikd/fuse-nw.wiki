@@ -1,8 +1,8 @@
 # Benchmark results: fuse vs QUIC/HTTP3
 
-See [Architecture](Architecture) for how the harness is built,
-[Design Decisions](Design-Decisions) for why it's built that way, and
-[Reproducibility](Reproducibility) for exact versions/commands/raw data.
+See [Architecture](Net-Sim-Architecture) for how the harness is built,
+[Design Decisions](Net-Sim-Design-Decisions) for why it's built that way, and
+[Reproducibility](Net-Sim-Reproducibility) for exact versions/commands/raw data.
 This page is the numbers, what they actually mean, and where they might
 mislead you.
 
@@ -61,7 +61,7 @@ up as a per-run speed penalty on this host-local link.
 ![Mean throughput bar chart with stdev error bars](plots/fig7_summary_bar.png)
 
 Vector PDFs of every figure and the full `stats.md` are generated alongside
-the PNGs - see [Reproducibility](Reproducibility).
+the PNGs - see [Reproducibility](Net-Sim-Reproducibility).
 
 ## What's actually being measured
 
@@ -91,7 +91,7 @@ AIMD: any loss (NACK) observed in an RTT-length window halves the window
 SETUP-negotiated max). RTT is a smoothed (EWMA, 1/8) estimate from ACK
 timestamp echoes. QUIC/quic-go's congestion control was **not**
 independently audited - treated as a black box, per
-[Reproducibility](Reproducibility). This is a real asymmetry in how
+[Reproducibility](Net-Sim-Reproducibility). This is a real asymmetry in how
 thoroughly each side was characterized, not just in tuning.
 
 **Timing**: fuse's `stats.seconds` (`wait_for_lanes` in `transfer.cpp`)
@@ -150,7 +150,7 @@ conclusions from.)
   interleaved or randomized run order would close this gap and hasn't been
   done.
 - **Single machine, single session.** No multi-host, multi-kernel-version,
-  or multi-day reproduction. See [Reproducibility](Reproducibility) for the
+  or multi-day reproduction. See [Reproducibility](Net-Sim-Reproducibility) for the
   exact environment this ran on.
 - **QUIC's number is Caddy's general-purpose static file server**, not a
   tuned bulk-transfer QUIC implementation - a fairer from-the-ground-up
@@ -161,6 +161,6 @@ conclusions from.)
   accessible implementation to run here.
 - **2 GiB fixed payload size only.** No sweep across payload sizes or lane
   counts - `LANES=6` and `SIZE_MB=2048` were fixed for this run (see
-  [Design Decisions](Design-Decisions) #11 for why 6 lanes specifically).
+  [Design Decisions](Net-Sim-Design-Decisions) #11 for why 6 lanes specifically).
   Different sizes/lane counts would likely change the absolute numbers and
   possibly the shape of the retransmit/throughput relationship.

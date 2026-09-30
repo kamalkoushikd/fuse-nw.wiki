@@ -1,75 +1,112 @@
-# Architecture
+# Fuse protocol architecture
 
-## Topology
+Fuse is a general-purpose datagram transport protocol built directly on
+UDP - not "a UDP-based file transfer tool," a protocol of its own, in the
+same design space as TCP or QUIC but with different tradeoffs. It targets
+workloads that mix **loss-tolerant** streams (telemetry-like, latency-
+sensitive) and **loss-intolerant** streams (bulk transfer, correctness-
+sensitive) over a single session, letting each stream pick its own
+reliability/ordering policy rather than the protocol assuming one workload.
+Source: `docs/ROADMAP.md`, `BUILD.md`.
 
-Two podman pods, each its **own network namespace**, joined by one real
-bridge network. Not a shared-netns pod, not loopback - rx and tx are
-genuinely separate hosts on a real veth+bridge link (1500 MTU, real kernel
-IP stack). See [Design Decisions](Design-Decisions) for why this shape, not
-the VM-per-side setup it replaced.
+## Layer stack
+
+Built in stages, each with its own acceptance criteria (`BUILD.md`) - see
+[Design Decisions](Design-Decisions) for why each stage exists and what
+motivated it:
 
 ```mermaid
-flowchart LR
-    subgraph rootful["host, rootful podman"]
-        subgraph podrx["pod: rx (own netns)"]
-            RX["fuse_quickstart_recv\n(or caddy HTTP/3 server)"]
-        end
-        subgraph podtx["pod: tx (own netns)"]
-            TX["fuse_quickstart_send\n(or curl --http3-only)"]
-        end
-        BR((("fusenet\nbridge")))
-        RX --- BR
-        TX --- BR
-    end
-    PAYLOAD[(".cache/payload\nhost bind-mount, read-only")] -.-> RX
-    PAYLOAD -.-> TX
-    LOGS[(".cache/logs\nhost bind-mount, read-write")] -.-> RX
-    LOGS -.-> TX
+flowchart TD
+    S0["Stage 0 — frame format\n(TCP scaffold, superseded by Stage 1's\ndatagram header for the real data plane)"]
+    S1["Stage 1 — datagram block layer\nsender registry · receiver bitmask (O(1) loss detection)\naux channel: Heartbeat / ACK / NACK · retransmission"]
+    S2["Stage 2 — SETUP handshake\nDATA → HASH-REPLY → FINACK, independent retry state machines"]
+    S3["Stage 3 — worker threads\nstatic stream→worker routing, lock-free SPSC aux→worker signalling"]
+    S4["Stage 4 — per-stream flags\nLOSSLESS · ORDERED · COALESCE"]
+    S5["Stage 5 — per-stream AIMD congestion control\nRTT from ACK timestamp echo"]
+    S6["Stage 6 — optional topology-aware worker pinning\n(measured: hurts on this host - opt-in, not a default)"]
+    S7["Stage 7 — optional forced encryption\nDTLS 1.2/1.3, wolfSSL, PSK cipher suites"]
+    S8["Stage 8 — benchmark harness\nhead-to-head vs reference QUIC (quinn)"]
+    S0 --> S1 --> S2 --> S3 --> S4 --> S5
+    S5 -.optional.-> S6
+    S5 -.optional.-> S7
+    S1 & S2 & S3 & S4 & S5 --> S8
 ```
 
-The same shape runs twice in parallel implementations: `scripts/net-sim/`
-for fuse itself, `scripts/net-sim/quic/` for the QUIC/HTTP3 comparison.
-Same bridge, same pod-per-side pattern, different image and entrypoint.
+Stages 0-5 are workload-agnostic by design rule (`BUILD.md`'s explicit
+non-goals: "any hardcoded assumption about workload type ... inside
+Stages 0-5" is disallowed). Only Stage 6 (topology hints), Stage 7
+(encryption), and the calling application are allowed to be deployment- or
+domain-specific.
 
-## Components
+## Wire format
 
-| File | Role |
+Every datagram starts with a fixed 2-byte outer header (`version`,
+`msg_type`) - a receiver rejects any version it doesn't understand before
+interpreting a further byte, and all multi-byte fields are big-endian
+(`include/fuse/proto/wire.hpp`). The format has moved through 7 versions
+since the Stage 1 baseline, each bump driven by a specific correctness or
+throughput problem - full history on [Design Decisions](Design-Decisions).
+
+**Block header** (the data-plane unit): `stream_id: uint16`,
+`seq_no: uint64` (monotonic per stream), `flags: uint8` (bit0
+retransmission, bit1 last-block), `payload_len: uint16`, plus (since v2) an
+explicit byte offset. Target payload ~1200 bytes to stay under typical path
+MTU; the sender adaptively grows this toward a ceiling when the link proves
+it can carry more (`kMaxPayloadSize`), never assumed.
+
+**SETUP payload** (negotiated once, before any data-plane traffic):
+protocol version, worker count, stream count, and per-stream config
+(`stream_id`, an explicit `worker_id` - "avoid cross-side formula-mismatch
+assumptions" per `BUILD.md` - `stream_flags`, `block_size`,
+`window_size`). A three-way DATA → HASH-REPLY → FINACK handshake protects
+this negotiation itself, since nothing else exists yet to protect it at
+that point in the session.
+
+## Two public APIs
+
+| | `fuse/transfer.hpp` | `fuse/sdk.h` |
+|---|---|---|
+| Shape | one call moves a whole buffer/file | TCP-socket-style: listen/accept/connect/send/recv |
+| Unit | sharded across `lanes` (parallel worker threads) | one message per `send`/`recv` (`SOCK_SEQPACKET`-like) |
+| Setup cost | ~0 - session salt piggybacked on first data packets, no round trip | ≥1 RTT - HELLO/HelloAck handshake (`sdk.cpp:fuse_connect`) |
+| Concurrency per connection | N lane threads in parallel | serialized - "a given connection serialises its own send and receive internally" (`sdk.h`) |
+| Use case | move one big buffer or file, fast | request/response-style message exchange |
+| Docs | `docs/USAGE.md` | `docs/SDK.md` |
+
+Both sit on the same underlying block layer, registry, and (optionally)
+session crypto - they're two different framings of the same transport, not
+two different transports. The SDK is the C ABI the Python bindings attach
+to; C++ callers may prefer `fuse/transfer.hpp` directly.
+
+## Key subsystems
+
+| Header/source | What it does |
 |---|---|
-| `Containerfile` | Minimal Fedora image: `glibc`/`libstdc++`/`libgcc`/`coreutils`. fuse's binaries are **not** baked in - bind-mounted instead, so the image doesn't need rebuilding after every `cmake --build`. |
-| `stage-bin.sh` | Copies the host-built `fuse_quickstart_send`/`recv` + their non-system shared libs into `.cache/payload/{bin,lib}`, then `chcon`s it `container_file_t` (see Design Decisions #5). Rootless, no root needed. |
-| `entrypoint.sh` | The image's `ENTRYPOINT`. Reads `ROLE` (`rx`/`tx`) and execs the right binary directly against the container's real interface - no VM, no PID 1 tricks. Pipes output through `stdbuf -oL -eL | tee` to a host-mounted log file (Design Decisions #9). |
-| `rx-pod.yaml` / `tx-pod.yaml` | One-container Kube Pod each. `tx`'s `PEER` is a literal `@RX_IP@` placeholder, templated at play time (Design Decisions #6). |
-| `run.sh` | Orchestrates one fuse transfer: bring up `fusenet`, play rx, read back its IP, template + play tx, wait, diff sha256, tear down. One `pkexec` call for the whole thing. |
-| `quic/` | Same shape for the QUIC/HTTP3 comparison - `curl`+`caddy` instead of fuse's own binaries (Design Decisions #7, #8). `rx` generates its own payload (HTTP is pull, not push) and never exits on its own, so `quic/run.sh` waits only for the client and tears the server down explicitly. |
-| `compare.sh` | Runs `run.sh` then `quic/run.sh`, prints a throughput table from both. |
-| `benchmark.sh` + `bench-loop.sh` + `bench-summary.py` | Runs both protocols N times each (default 100), one CSV row per run, one `pkexec` prompt for the *entire* sweep (Design Decisions #12). `bench-summary.py` computes mean/stdev/min/max/median/p95. |
-| `plot-benchmark.py` | Turns `benchmark.csv` into 7 figures (box plot, histograms, CDF, time series, retransmit distribution + correlation, summary bar) as PNG+PDF, plus `stats.md` with 95% CIs and Pearson r. |
-| `legacy/` | The QEMU/KVM VM-per-side harness this replaced. Kept for reference - see Design Decisions #1. |
+| `fuse/proto/wire.hpp` | Wire format constants, versioned (see above) |
+| `fuse/proto/block.hpp` / `block.cpp` | Block header encode/decode |
+| `fuse/proto/registry.hpp` / `registry.cpp` | Sender-side retransmit registry - fixed-size circular array, `seq_no % window_size` indexed, single writer per registry, no locks |
+| `fuse/proto/receiver.hpp` / `receiver.cpp` | Receive window + O(1) loss detection: `missing = expected_mask & ~received_bitmask`, set bits enumerated via `__builtin_ctzll` |
+| `fuse/proto/reassembly.hpp` / `reassembly.cpp` | Out-of-order block handling for `ORDERED=1` streams |
+| `fuse/proto/congestion.hpp` | Per-stream AIMD congestion control (verified from source for the [net-sim benchmark](Net-Sim-Benchmark-Results) too) |
+| `fuse/proto/session_crypto.hpp` / `session_crypto.cpp` | AES-256-GCM via wolfSSL, session key via HKDF from a PSK + salt |
+| `fuse/proto/dtls.hpp` / `dtls.cpp` | Optional DTLS 1.2/1.3 path (Stage 7) - ECDHE-PSK, forward secrecy, at the cost of GSO batching |
+| `fuse/proto/setup.hpp` / `setup.cpp` | SETUP handshake (Stage 2) |
+| `fuse/proto/orchestrator.hpp` / `orchestrator.cpp` | Autoscaling worker pool (throughput-based scaling) - see [Design Decisions](Design-Decisions) for its integration status |
+| `fuse/proto/send_queue.hpp`, `spsc_ring.hpp` | Lock-free sender queue / single-producer-single-consumer ring (the "lock-free write pipeline" for receive-straight-to-disk) |
+| `fuse/proto/digest.hpp` / `digest.cpp`, `hash.hpp` | Whole-file digest for resume verification |
+| `fuse/proto/udp.hpp`, `udp_common.cpp`, `udp_linux.cpp`, `udp_darwin.cpp` | OS-specific socket layer - UDP GSO batching on send, `recvmmsg` on receive (Linux); a macOS implementation was split out later (see git history in [Design Decisions](Design-Decisions)) |
+| `fuse/mux_transfer.hpp` / `src/proto/mux_transfer.cpp` | Multiplexed transfer path |
 
-## What `run.sh` actually does
+## What's deliberately *not* here
 
-1. `stage-bin.sh` - stage + relabel the fuse binaries (rootless).
-2. One `pkexec` call, everything below in the same privileged block:
-   1. Build the image if missing.
-   2. Create the `fusenet` bridge network if missing.
-   3. Tear down any leftover `rx`/`tx` pods from a previous run.
-   4. Play `rx-pod.yaml`. Poll its log file for "listening on" (no root
-      needed to read it - see Design Decisions #9).
-   5. Read `rx`'s real IP via `podman inspect ... NetworkSettings.Networks.fusenet.IPAddress`.
-   6. `sed` that IP into a rendered copy of `tx-pod.yaml`, play it.
-   7. Poll both containers' state until `exited`.
-   8. Tear down both pods and the network.
-3. Back in the unprivileged shell: grep both log files for the result
-   lines, diff the sha256 each side printed, print pass/fail.
+Per `BUILD.md`'s explicit non-goals: no mid-session worker/stream
+rebalancing or block-size/window renegotiation (static at SETUP only for
+this version), no mandatory encryption (opt-in via
+`encryption_required`, unlike QUIC), no certificate/PKI authentication
+(PSK by design - certs are a possible future option, not in scope), and no
+hardcoded workload assumptions inside Stages 0-5.
 
-`benchmark.sh` is the same shape, looped N times inside one `bench-loop.sh`
-invocation instead of once, with per-iteration results appended to a CSV
-instead of printed and discarded.
-
-## Why root, in one line
-
-Rootless podman's default networking (`pasta`) fails outright in this
-environment for *any* bridge network - confirmed by reproducing it with a
-bare `podman run --network <bridge>`, nothing specific to this harness.
-Root podman uses real netavark bridge plumbing instead, no pasta involved.
-Full detail in [Design Decisions](Design-Decisions) #3.
+See [Design Decisions](Design-Decisions) for why each of these choices was
+made, [Benchmarks](Benchmarks) for what's actually been measured, and the
+in-repo `docs/USAGE.md` / `docs/SDK.md` for API reference and usage
+examples.

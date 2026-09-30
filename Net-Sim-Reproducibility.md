@@ -66,7 +66,7 @@ running it as a distribution (N=100) rather than a single number.
 ## Raw data
 
 The exact CSV behind every number and figure on the
-[Benchmark Results](Benchmark-Results) page:
+[Benchmark Results](Net-Sim-Benchmark-Results) page:
 [`benchmark.csv`](benchmark.csv) (201 lines: header + 100 fuse rows + 100
 QUIC rows; columns: `run,protocol,bytes,seconds,mbps,retransmits,sha_match`).
 Re-derive any statistic from it independently, or feed it into your own
@@ -83,7 +83,7 @@ regenerated binaries, not hand-authored content.
 - **Single machine, single session.** All 200 runs happened back to back on
   one host in one sitting. No multi-host, multi-kernel-version, or
   multi-day reproduction has been done. See
-  [Benchmark Results: Threats to Validity](Benchmark-Results#threats-to-validity).
+  [Benchmark Results: Threats to Validity](Net-Sim-Benchmark-Results#threats-to-validity).
 - **Run order was sequential, not interleaved or randomized**: all 100 fuse
   runs, then all 100 QUIC runs - not alternating. If anything drifted on
   the host over the ~20-30 minute sweep (thermal, background load), it
