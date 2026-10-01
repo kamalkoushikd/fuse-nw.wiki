@@ -5,8 +5,12 @@ This page is how it got there: the staged build plan's rationale, the wire
 format's version-by-version history, the performance iterations the
 benchmark suite drove, and the open tradeoffs still awaiting a decision.
 Primary sources: `BUILD.md`, `docs/ROADMAP.md`, `include/fuse/proto/wire.hpp`,
-`bench/RESULTS.md`, `Fuse Open Design Decisions.pdf`, `bugs_to_be_fixed.md`,
-and `git log`.
+`bench/RESULTS.md`, `Fuse Open Design Decisions.pdf`, and `git log` - plus,
+for the bug-fix status below, direct reads of current source
+(`reassembly.hpp`, `registry.hpp`, `transfer.cpp`, `udp_common.cpp`,
+`mux_transfer.hpp`) rather than the now-removed `bugs_to_be_fixed.md`
+checklist, whose findings are superseded by this verification, not just
+deleted outright.
 
 ## Why staged, and why this order
 
@@ -186,61 +190,82 @@ what the fixes were:
   Fuse *lost* to QUIC by 8x; with AES-NI wired in, it wins. This is now
   automated in `FuseWolfSSL.cmake`, which logs which path it selected.
 
-## Twelve open tradeoffs (not yet decided)
+## Bug fixes, verified against current source
 
-`Fuse Open Design Decisions.pdf` (Sep 25, 2026) lists items found "while
-fixing bugs in Fuse" that "aren't simple fixes - each one involves a
-trade-off, and needs a decision" before code changes. Condensed (see the
-PDF for full wording):
+An earlier audit pass (`bugs_to_be_fixed.md`, now removed - its findings
+are superseded by this section, not just deleted outright) listed 30 items.
+Rather than keep republishing that checklist as new fixes landed around it,
+this section was re-verified directly against current source - not the
+checklist's own text, which does not update itself - so it stays accurate
+as the code keeps moving. All seven items the checklist marked **critical**
+are confirmed fixed:
 
-| # | Topic | The tradeoff |
+1. **Out-of-order-block double-copy**: `reassembly.hpp`'s `Slot` now holds
+   no payload at all - "An out-of-order block's payload is written straight
+   to the sink the instant it arrives... the slot is only a presence flag."
+2. **64-block window ceiling**: `kMaxWindow = 1024` now (was 64), backed by
+   a `kMaskWords`-wide bitmask, not a single `uint64` - the v3/v5 wire bumps
+   above.
+3. **Stale `meta`-vector retransmit bug**: gone - `RegistrySlot` now carries
+   an explicit `offset` field instead, with a comment explaining exactly
+   why (`block_size` adapts mid-stream, so `seq_no * block_size` would
+   misplace a retransmit of an earlier block).
+4. **`StreamStart` had no session ID**: it carries a `nonce` now (the v3
+   wire bump), "chosen fresh per lane per attempt," echoed back in `Ack`,
+   specifically to stop a late reply from a prior attempt being mistaken
+   for confirmation of a new one.
+5. **RTO clock reset on a failed retransmit send**: fixed, with the
+   reasoning now in the code itself - "A refused send (buffer full) must
+   not count as progress, or the block is never retransmitted and the
+   transfer stalls." `last_progress` only advances on a confirmed send now.
+6. **Nonce-exhaustion / sequence-reuse guard in `LaneCipher`**: *not
+   confirmed either way* - no explicit guard found, but also not confirmed
+   still missing. Lower practical urgency than the other six (`seq_no` is a
+   64-bit monotonic counter; realistic exhaustion within one session is
+   astronomically unlikely), but worth a direct look if encryption's threat
+   model matters to you.
+7. **`auth_failures` never set `AuthFailed`**: fixed - a receiver now
+   returns `AuthFailed` once failures exceed 50% of a sampled window
+   (`auth_failures * 2 > auth_sample`, sampled from 20 blocks on).
+
+Several **high-severity** items are also confirmed fixed: IPv6 is fully
+supported now (`PeerAddr` is `sockaddr_storage`-backed, `AF_INET6` parsing/
+formatting throughout `udp_common.cpp`) - resolving open-tradeoff #2 below.
+`recv_batch` captures every datagram's own source address now, not just the
+first. `worst()` picks the most severe status via an explicit severity
+ordering, not just the last non-`Ok` one seen. The data-plane transfer path
+has a real `StreamClose` message (`kStreamCloseFinished`/`kStreamCloseAborted`)
+now, not just the SDK layer.
+
+**Confirmed still open**, not silently dropped: `RegistrySlot` still embeds
+a full payload copy rather than a pointer (open-tradeoff #3 below);
+`send_file`/`receive_file` still read/write the whole file via one
+in-memory `std::vector` (#4); ACK/NACK/close control messages still go out
+unencrypted even when data blocks are (#6); `send_lane()` is 536 lines now,
+not fewer (#11 - it grew, it wasn't split).
+
+## Open tradeoffs
+
+`Fuse Open Design Decisions.pdf` (Sep 25, 2026) originally listed 12 items
+"found while fixing bugs in Fuse" that "aren't simple fixes - each one
+involves a trade-off, and needs a decision." Two are now resolved (see
+above); the other ten are confirmed still open by direct source check,
+condensed here (full wording in the PDF):
+
+| # | Topic | Status |
 |---|---|---|
-| 1 | Autoscaling worker pool exists but isn't wired into the real send/receive path | turn it on for real (bigger change, real upside) vs. leave static |
-| 2 | IPv4-only | add IPv6 now vs. defer until needed |
-| 3 | Sender keeps a full copy of every unsent chunk in its retransmit registry (~4 MB/connection) | point at the caller's original buffer instead (saves memory, but requires the app to keep that buffer alive - safe in one code path, risky in another) |
-| 4 | `send_file`/`receive_file` load the whole file into memory | stream in chunks now vs. keep documenting the memory requirement |
-| 5 | In-flight window capped low; no per-message connection ID | bundle both into the next wire-format bump vs. wait for one that's needed anyway - held off bundling *right after* the v4 security fix specifically to keep that change independently reviewable |
-| 6 | Control messages (ACK/NACK/close) aren't encrypted even when data is | the most dangerous version of this (connection-freezing) is already fixed; closing the rest means encrypting control traffic too, at a cost |
-| 7 | A retried connection attempt can create a duplicate half-finished connection (resource leak, not a security issue - that part's fixed) | proper retry dedup (fiddly) vs. a cleanup sweep vs. leave it (bounded by realistic retry counts) |
-| 8 | Unencrypted mode has no peer identity verification | this is how unencrypted mode is *supposed* to work, not a bug - needs clearer documentation either way |
-| 9 | CPU pinning is measured to hurt (~6%) but nothing warns when it's enabled, because the library has no logging at all | build a small logging system vs. hand back a value the caller can print itself |
-| 10 | NUMA-aware placement compiles and no-ops safely where unsupported, but was never measured on real NUMA hardware | run it for real and document, vs. mark "built but unverified" |
-| 11 | `send_lane()` is ~280 lines doing handshake + batching + retransmit-on-NACK + retransmit-on-RTO + block-size adaptation in one function | split it up now vs. wait - a lot of tested changes just landed in that exact function |
-| 12 | An automated code-graph tool flagged 195 possibly-disconnected pieces of code | needs human review to tell genuinely dead code from tool noise |
-
-## Known bugs and gaps (as of the last audit pass)
-
-`bugs_to_be_fixed.md` is a 30-item pre-publication checklist, severity-
-ranked. The seven marked critical, condensed (see the file for exact
-file/line references and full reasoning):
-
-1. **Out-of-order blocks double-copied** instead of written direct to their
-   final sink position, even though the position is already known on
-   arrival (`reassembly.hpp`/`.cpp`).
-2. **The 64-block window cap is a hard throughput ceiling on any real-RTT
-   path** - at 50 ms RTT, `window_bytes / RTT ≈ 40 MB/s`, about 3% of
-   loopback peak. Fixing it needs a wire-format change (a wider or
-   run-length-encoded ACK range) - called out in both this doc and
-   `docs/ROADMAP.md` as "the single highest-value protocol change left."
-3. A `meta` vector indexed by `seq_no` can, under a specific race, cause the
-   retransmit-lookup guard to silently discard a *valid* retransmit request
-   (`transfer.cpp`).
-4. `StreamStart` has no session ID/nonce, so a stale ACK from an earlier
-   attempt can be mistaken for confirming a new one.
-5. A failed retransmit send on RTO can reset the RTO clock on the *failure*
-   path, risking an unbounded hang under sustained congestion rather than
-   timing out.
-6. No nonce-exhaustion or sequence-reuse guard in `LaneCipher` - the AEAD
-   safety property depends entirely on `seq_no` staying unique per lane per
-   session, with no runtime enforcement.
-7. `auth_failures` is counted but never actually triggers
-   `TransferStatus::AuthFailed` - a receiver under active tampering
-   reports `Incomplete`, not the more actionable auth-failure status.
-
-The other 23 (architecture gaps like the worker pool not driving the real
-send loop, IPv6, reliability issues like `send_file` reading a whole file
-into RAM, and code-quality items) are in the full document, ranked by
-severity, each with exact file/line references.
+| ~~1~~ | ~~Autoscaling worker pool not wired into the real send/receive path~~ | **Resolved** - `fuse/mux_transfer.hpp` wires `WorkerOrchestrator` into a real transfer path. The original `transfer.hpp` path still uses a fixed lane count by choice, not by gap - see [Architecture](Architecture)'s three-API table |
+| ~~2~~ | ~~IPv4-only~~ | **Resolved** - IPv6 supported throughout the socket layer |
+| 3 | Sender keeps a full copy of every unsent chunk in its retransmit registry (~4 MB/connection) | **Open** - point at the caller's original buffer instead (saves memory, but requires the app to keep that buffer alive - safe in one code path, risky in another) |
+| 4 | `send_file`/`receive_file` load the whole file into memory | **Open** - stream in chunks now vs. keep documenting the memory requirement |
+| 5 | In-flight window capped low; no per-message connection ID | The window cap *was* raised (v5, 255→1024) as part of the same security-motivated v4 bump's aftermath; a per-message connection ID is still open |
+| 6 | Control messages (ACK/NACK/close) aren't encrypted even when data is | **Open** - confirmed: no `cipher.seal` around `encode_ack`/`encode_nack`. The most dangerous version (connection-freezing) is already fixed; closing the rest means encrypting control traffic too, at a throughput cost |
+| 7 | A retried connection attempt can create a duplicate half-finished connection (resource leak, not a security issue - that part's fixed) | **Open**, not independently re-verified - proper retry dedup (fiddly) vs. a cleanup sweep vs. leave it (bounded by realistic retry counts) |
+| 8 | Unencrypted mode has no peer identity verification | **Open**, not independently re-verified - this is how unencrypted mode is *supposed* to work, not a bug; needs clearer documentation either way |
+| 9 | CPU pinning is measured to hurt (~6%) but nothing warns when it's enabled, because the library has no logging at all | **Open**, not independently re-verified - build a small logging system vs. hand back a value the caller can print itself |
+| 10 | NUMA-aware placement compiles and no-ops safely where unsupported, but was never measured on real NUMA hardware | **Open**, not independently re-verified - run it for real and document, vs. mark "built but unverified" |
+| 11 | `send_lane()` does handshake + batching + retransmit-on-NACK + retransmit-on-RTO + block-size adaptation in one function | **Open, and grew** - 536 lines now (was ~280) - more functionality landed in it (IPv6, the nonce handshake), consistent with the PDF's own reasoning for waiting: "a lot of tested changes just landed in that exact function" |
+| 12 | An automated code-graph tool flagged 195 possibly-disconnected pieces of code | **Open**, not independently re-verified - needs human review to tell genuinely dead code from tool noise |
 
 ## The build-out, commit by commit
 
@@ -251,8 +276,8 @@ severity, each with exact file/line references.
 3. `b5db24f` — split `UdpSocket` into OS-specific files, added a macOS (Darwin) implementation
 4. `5ee8692`, `c207b7b`, `04d49c5`, `5e2d4b0` — macOS implementation cleanup passes
 5. `fef1fd7` — graceful exit + progress tracking for bulk transfers
-6. `ba57eab` — widened the receive window (the v3 bump above), added IPv6 *scaffolding attempts* (still incomplete per bugs_to_be_fixed.md #12), removed CPU pinning as a default, wired the worker pool into a real transfer path
-7. `20e0caa` — bug-fix pass against the audit doc
+6. `ba57eab` — widened the receive window (the v3 bump above), added IPv6, removed CPU pinning as a default, wired the worker pool into a real transfer path
+7. `20e0caa` — bug-fix pass against the audit doc - confirmed to have actually landed, not just claimed, by direct source check: see "Bug fixes, verified against current source" above
 8. `d5f0f46` — receive straight to disk through a lock-free write pipeline (the SPSC ring)
 9. `db951af` — resume support for interrupted file transfers (the v7 wire bump)
 10. `46d7431`, `82a5e01` — PyPI packaging

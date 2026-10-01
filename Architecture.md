@@ -62,21 +62,26 @@ assumptions" per `BUILD.md` - `stream_flags`, `block_size`,
 this negotiation itself, since nothing else exists yet to protect it at
 that point in the session.
 
-## Two public APIs
+## Three public APIs
 
-| | `fuse/transfer.hpp` | `fuse/sdk.h` |
-|---|---|---|
-| Shape | one call moves a whole buffer/file | TCP-socket-style: listen/accept/connect/send/recv |
-| Unit | sharded across `lanes` (parallel worker threads) | one message per `send`/`recv` (`SOCK_SEQPACKET`-like) |
-| Setup cost | ~0 - session salt piggybacked on first data packets, no round trip | ≥1 RTT - HELLO/HelloAck handshake (`sdk.cpp:fuse_connect`) |
-| Concurrency per connection | N lane threads in parallel | serialized - "a given connection serialises its own send and receive internally" (`sdk.h`) |
-| Use case | move one big buffer or file, fast | request/response-style message exchange |
-| Docs | `docs/USAGE.md` | `docs/SDK.md` |
+| | `fuse/transfer.hpp` | `fuse/sdk.h` | `fuse/mux_transfer.hpp` |
+|---|---|---|---|
+| Shape | one call moves a whole buffer/file | TCP-socket-style: listen/accept/connect/send/recv | one call, multiplexed streams over one socket |
+| Unit | sharded across `lanes` - fixed thread count, one thread + one socket per lane | one message per `send`/`recv` (`SOCK_SEQPACKET`-like) | `num_streams` logical streams serviced by a dynamically-scaled worker pool, one shared socket |
+| Thread count | = `lanes`, fixed for the call | one background thread per connection | adapts at runtime via `WorkerOrchestrator` (target/scale-in utilization bands, min/max bounds) |
+| Setup cost | ~0 - session salt piggybacked on first data packets, no round trip | ≥1 RTT - HELLO/HelloAck handshake (`sdk.cpp:fuse_connect`) | same block-layer handshake as `transfer.hpp` |
+| Use case | move one big buffer or file, fast, thread count = lane count is fine | request/response-style message exchange | more logical streams than you want OS threads |
+| Current limits | - | 1 MB retransmit buffers/connection, so thousands not hundreds-of-thousands of concurrent connections | **not yet supported**, unlike `transfer.hpp`: encryption, NAT-migration re-anchoring, adaptive block-size growth, GSO batching (`mux_transfer.hpp`'s own header comment) |
+| Docs | `docs/USAGE.md` | `docs/SDK.md` | **none yet** - not mentioned in either doc as of this writing |
 
-Both sit on the same underlying block layer, registry, and (optionally)
-session crypto - they're two different framings of the same transport, not
-two different transports. The SDK is the C ABI the Python bindings attach
-to; C++ callers may prefer `fuse/transfer.hpp` directly.
+All three sit on the same underlying block layer, registry, and (where
+supported) session crypto - different framings of the same transport, not
+different transports. `mux_transfer` is the newest of the three (see
+[Design Decisions](Design-Decisions)) and is where `WorkerOrchestrator`
+actually gets used in production code, not just its own unit tests - the
+original `transfer.hpp` path still uses a fixed lane count. The SDK is the
+C ABI the Python bindings attach to; C++ callers may prefer
+`fuse/transfer.hpp` or `fuse/mux_transfer.hpp` directly.
 
 ## Key subsystems
 
@@ -91,11 +96,10 @@ to; C++ callers may prefer `fuse/transfer.hpp` directly.
 | `fuse/proto/session_crypto.hpp` / `session_crypto.cpp` | AES-256-GCM via wolfSSL, session key via HKDF from a PSK + salt |
 | `fuse/proto/dtls.hpp` / `dtls.cpp` | Optional DTLS 1.2/1.3 path (Stage 7) - ECDHE-PSK, forward secrecy, at the cost of GSO batching |
 | `fuse/proto/setup.hpp` / `setup.cpp` | SETUP handshake (Stage 2) |
-| `fuse/proto/orchestrator.hpp` / `orchestrator.cpp` | Autoscaling worker pool (throughput-based scaling) - see [Design Decisions](Design-Decisions) for its integration status |
+| `fuse/proto/orchestrator.hpp` / `orchestrator.cpp` | `WorkerOrchestrator`: dynamic worker-pool scaling, shaped like a Kubernetes HPA (target/scale-in utilization bands, min/max bounds, a stabilization window, graceful drain). Explicitly the replacement for Stage 6's static CPU pinning, which measurement showed hurt, not helped. Wired into production code via `mux_transfer.hpp` (above) |
 | `fuse/proto/send_queue.hpp`, `spsc_ring.hpp` | Lock-free sender queue / single-producer-single-consumer ring (the "lock-free write pipeline" for receive-straight-to-disk) |
 | `fuse/proto/digest.hpp` / `digest.cpp`, `hash.hpp` | Whole-file digest for resume verification |
-| `fuse/proto/udp.hpp`, `udp_common.cpp`, `udp_linux.cpp`, `udp_darwin.cpp` | OS-specific socket layer - UDP GSO batching on send, `recvmmsg` on receive (Linux); a macOS implementation was split out later (see git history in [Design Decisions](Design-Decisions)) |
-| `fuse/mux_transfer.hpp` / `src/proto/mux_transfer.cpp` | Multiplexed transfer path |
+| `fuse/proto/udp.hpp`, `udp_common.cpp`, `udp_linux.cpp`, `udp_darwin.cpp` | OS-specific socket layer - UDP GSO batching on send, `recvmmsg` on receive (Linux); a macOS implementation was split out later (see git history in [Design Decisions](Design-Decisions)). `PeerAddr` supports both IPv4 and IPv6 (`sockaddr_storage`-backed) |
 
 ## What's deliberately *not* here
 
